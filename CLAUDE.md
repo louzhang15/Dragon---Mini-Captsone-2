@@ -48,15 +48,19 @@ so do not put a different frequency on the partner of a used channel.
   **We do not program them.** Only the robot ESP32 gets our code.
 - Dongle outputs: pressed = 0 V (LOW), released = 3.3 V (pulled up).
   Radio lost → all outputs return to released → robot stops (fail-safe).
-- 5 buttons used:
+- 5 arcade buttons wired to the handheld board headers. Wire the dongle output
+  that goes LOW for each button to its ESP32 pin (header → dongle output number
+  not yet measured; find it with a multimeter: held button = 0 V).
 
-| Dongle out | ESP32 pin | Button |
-|---|---|---|
-| 1 | 4 | Move left |
-| 2 | 5 | Move right |
-| 3 | 15 | Egg |
-| 4 | 34 | Wings |
-| 5 | 35 | Soap / bubbles |
+| Arcade button | Handheld header | ESP32 pin | Function |
+|---|---|---|---|
+| Blue | H6 | 4 | Move left |
+| Red | H7 | 5 | Move right |
+| Yellow | H8 | 15 | Forward |
+| Green | H9 | 34 | Back |
+| White | H2 (near R7) | 35 | Action (1 tap egg, 2 wings, 3 bubbles) |
+
+Arcade microswitches: use COM + NO. NC makes the button read as always pressed.
 
 GPIO 34/35 are input-only with no internal pull-up: they rely on the dongle's
 pull-up; add 10 kΩ to 3V3 if testing with the dongle unplugged.
