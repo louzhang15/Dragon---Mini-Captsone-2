@@ -75,6 +75,7 @@
   2) SERIAL MONITOR (115200 baud, send one letter):
        f = forward 1 s, b = back 1 s, l = left 1 s, r = right 1 s, x = stop
        e = egg, w = wings, s = soap, ? = print status, p = print parameters
+       c = auto course, k = straight calibration run, q = 90 deg spin test
   3) DONGLE WITHOUT ARCADE BUTTONS: touch a jumper wire from a button
      connector on the controller board to its GND pin = a button press.
 
@@ -131,6 +132,29 @@ float TRIM_LEFT   = 1.00;   // both left wheels  (DRV 1)
 float TRIM_RIGHT  = 1.00;   // both right wheels (DRV 2)
 bool  INVERT_LEFT  = false;
 bool  INVERT_RIGHT = false;
+
+// ===================== AUTO COURSE (no remote) ================
+// Timed run of the MEC2105 course (Parcours_MEC2105_H2026, 1829 x 1219 mm):
+//   start square, facing the arrow -> forward to the top-right circle,
+//   spin LEFT 90 deg -> forward to the top-left circle,
+//   spin LEFT 90 deg -> forward to the bottom-left circle (finish),
+//   then flap the wings. No egg, no bubbles.
+// Start: hold the action (white) button COURSE_HOLD_MS, phone "Auto course"
+// button, or serial 'c'. Any button press, phone stop, or serial 'x' aborts.
+// No wheel sensors: the run is purely timed. CALIBRATE before using it:
+//   serial 'k' = drive straight COURSE_TEST_MM -> measure the distance,
+//                then COURSE_SPEED_MMS = COURSE_SPEED_MMS x measured / COURSE_TEST_MM
+//   serial 'q' = one left spin of COURSE_TURN90_MS -> adjust until it is 90 deg
+// Recalibrate with a full battery: speed drops as the battery drains.
+float         COURSE_SPEED_MMS  = 300;   // straight-line speed, mm/s (MEASURE IT)
+unsigned long COURSE_TURN90_MS  = 600;   // spin time for 90 deg (MEASURE IT)
+int           COURSE_LEG1_MM    = 644;   // start square centre -> top-right circle centre
+int           COURSE_LEG2_MM    = 1289;  // top-right -> top-left circle centre
+int           COURSE_LEG3_MM    = 644;   // top-left -> bottom-left circle centre
+unsigned long COURSE_PAUSE_MS   = 500;   // full stop between moves
+unsigned long COURSE_HOLD_MS    = 2000;  // hold action button this long to start
+bool          COURSE_FLAP_EACH_STOP = false; // true = flap at every circle, not only the end
+int           COURSE_TEST_MM    = 1000;  // distance for the 'k' calibration run
 
 // ======================= WING SETTINGS ========================
 // Angles are servo angles (0..180). REST = start position, FLAP = flapped.
@@ -455,9 +479,18 @@ void runTapAction(int taps) {
   else                { Serial.println("bubbles"); soapStart(); }  // 3 or more
 }
 
+void courseStart(char which);   // defined after the drive code
+bool courseActive();
+
 void updateTaps(unsigned long now) {
   Button &b = buttons[BTN_ACTION];
   if (b.justPressed) { tapCount++; lastTapAt = now; }
+  // Long hold = start the auto course (the taps of this hold are dropped).
+  if (tapCount == 1 && b.stable && now - lastTapAt >= COURSE_HOLD_MS && !courseActive()) {
+    tapCount = 0;
+    courseStart('c');
+    return;
+  }
   if (tapCount > 0 && !b.stable && now - lastTapAt >= TAP_WINDOW_MS) {
     runTapAction(tapCount);
     tapCount = 0;
@@ -572,6 +605,87 @@ void updateDrive(unsigned long now, float dt) {
 }
 
 
+// ================== AUTO COURSE (timed steps) =================
+enum StepType { ST_FWD, ST_LEFT, ST_RIGHT, ST_PAUSE, ST_WINGS };
+struct Step { StepType type; unsigned long ms; };
+const int MAX_STEPS = 16;
+Step courseSteps[MAX_STEPS];
+int  courseLen = 0, courseIdx = -1;
+unsigned long courseStepStart = 0;
+bool courseWingsStarted = false;
+
+bool courseActive() { return courseIdx >= 0; }
+
+void addStep(StepType t, unsigned long ms) {
+  if (courseLen < MAX_STEPS) courseSteps[courseLen++] = {t, ms};
+}
+
+// Time to cover mm, plus half the ramp (the ramp loses about RAMP/2 of travel)
+unsigned long mmToMs(int mm) {
+  float v = COURSE_SPEED_MMS > 10 ? COURSE_SPEED_MMS : 10;
+  return (unsigned long)(1000.0f * mm / v) + RAMP_TIME_MS / 2;
+}
+
+void courseStop(const char* why) {
+  if (courseIdx < 0) return;
+  courseIdx = -1;
+  simMove = 0;
+  Serial.printf("[course] stopped: %s\n", why);
+}
+
+// which: 'c' = full course, 'k' = straight calibration, 'q' = one 90 deg left spin
+void courseStart(char which) {
+  courseLen = 0;
+  if (which == 'k') {
+    addStep(ST_FWD, mmToMs(COURSE_TEST_MM));
+  } else if (which == 'q') {
+    addStep(ST_LEFT, COURSE_TURN90_MS);
+  } else {
+    addStep(ST_FWD,   mmToMs(COURSE_LEG1_MM));   addStep(ST_PAUSE, COURSE_PAUSE_MS);
+    if (COURSE_FLAP_EACH_STOP) addStep(ST_WINGS, 0);
+    addStep(ST_LEFT,  COURSE_TURN90_MS);         addStep(ST_PAUSE, COURSE_PAUSE_MS);
+    addStep(ST_FWD,   mmToMs(COURSE_LEG2_MM));   addStep(ST_PAUSE, COURSE_PAUSE_MS);
+    if (COURSE_FLAP_EACH_STOP) addStep(ST_WINGS, 0);
+    addStep(ST_LEFT,  COURSE_TURN90_MS);         addStep(ST_PAUSE, COURSE_PAUSE_MS);
+    addStep(ST_FWD,   mmToMs(COURSE_LEG3_MM));   addStep(ST_PAUSE, COURSE_PAUSE_MS);
+    addStep(ST_WINGS, 0);
+  }
+  courseIdx = 0;
+  courseStepStart = millis();
+  courseWingsStarted = false;
+  Serial.printf("[course] start '%c', %d steps\n", which, courseLen);
+}
+
+void updateCourse(unsigned long now) {
+  if (courseIdx < 0) return;
+  // Safety: any direction button aborts (the action button too, after start).
+  for (int i = 0; i < NUM_BTN; i++)
+    if (buttons[i].justPressed) { courseStop("button pressed"); return; }
+
+  Step &st = courseSteps[courseIdx];
+  bool done = false;
+  unsigned long t = now - courseStepStart;
+  switch (st.type) {
+    case ST_FWD:   simMove = 'f'; simUntil = now + 50; done = (t >= st.ms); break;
+    case ST_LEFT:  simMove = 'l'; simUntil = now + 50; done = (t >= st.ms); break;
+    case ST_RIGHT: simMove = 'r'; simUntil = now + 50; done = (t >= st.ms); break;
+    case ST_PAUSE: simMove = 0;   done = (t >= st.ms); break;
+    case ST_WINGS:
+      simMove = 0;
+      if (!courseWingsStarted) { wingsStart(); courseWingsStarted = true; }
+      done = (wingState == WING_IDLE && t > 50);
+      break;
+  }
+  if (done) {
+    simMove = 0;
+    courseIdx++;
+    courseStepStart = now;
+    courseWingsStarted = false;
+    if (courseIdx >= courseLen) { courseIdx = -1; Serial.println("[course] finished"); }
+  }
+}
+
+
 // ================== LIVE-TUNABLE PARAMETERS ===================
 // Table of every setting the phone page can change. To add one: make the
 // variable non-const in the settings block, then add a line here
@@ -599,6 +713,13 @@ Param params[] = {
   {"ramp",   "Ramp time (ms)",           "Drive", P_ULONG, &RAMP_TIME_MS,        0,    2000,  10},
   {"combo",  "Combo delay (ms)",         "Drive", P_ULONG, &COMBO_DELAY_MS,      0,    300,   5},
   {"tapWin", "Tap window (ms)",          "Action",P_ULONG, &TAP_WINDOW_MS,       200,  1500,  50},
+  {"cSpd",   "Course speed (mm/s)",      "Course",P_FLOAT, &COURSE_SPEED_MMS,    50,   1500,  5},
+  {"cT90",   "Spin 90 deg (ms)",         "Course",P_ULONG, &COURSE_TURN90_MS,    100,  3000,  10},
+  {"cL1",    "Leg 1 (mm)",               "Course",P_INT,   &COURSE_LEG1_MM,      0,    2000,  5},
+  {"cL2",    "Leg 2 (mm)",               "Course",P_INT,   &COURSE_LEG2_MM,      0,    2500,  5},
+  {"cL3",    "Leg 3 (mm)",               "Course",P_INT,   &COURSE_LEG3_MM,      0,    2000,  5},
+  {"cPause", "Pause between moves (ms)", "Course",P_ULONG, &COURSE_PAUSE_MS,     0,    3000,  50},
+  {"cFlapAll","Flap at every circle",    "Course",P_BOOL,  &COURSE_FLAP_EACH_STOP,0,   1,     1},
   {"trL",    "Trim left wheels",         "Wheels",P_FLOAT, &TRIM_LEFT,           0,    1.5,   0.01},
   {"trR",    "Trim right wheels",        "Wheels",P_FLOAT, &TRIM_RIGHT,          0,    1.5,   0.01},
   {"invL",   "Invert left wheels",       "Wheels",P_BOOL,  &INVERT_LEFT,         0,    1,     1},
@@ -730,8 +851,9 @@ void handleSerial(unsigned long now) {
   while (Serial.available()) {
     char c = tolower(Serial.read());
     switch (c) {
-      case 'f': case 'b': case 'l': case 'r': simMove = c; simUntil = now + 1000; break;
-      case 'x': simMove = 0; break;
+      case 'f': case 'b': case 'l': case 'r': courseStop("serial"); simMove = c; simUntil = now + 1000; break;
+      case 'x': courseStop("serial x"); simMove = 0; break;
+      case 'c': case 'k': case 'q': courseStart(c); break;
       case 'e': eggToggle();  break;
       case 'w': wingsStart(); break;
       case 's': soapStart();  break;
@@ -784,6 +906,9 @@ input{-webkit-user-select:auto;user-select:auto}
 <div class="act">
  <button onclick="cmd('e')">Egg (open / close)</button>
  <button onclick="cmd('w')">Wings (3 flaps)</button>
+ <button onclick="cmd('c')">Auto course</button>
+ <button onclick="cmd('k')">Test: straight</button>
+ <button onclick="cmd('q')">Test: spin 90</button>
  <button id="soap">Bubbles (hold)</button>
 </div>
 <div id="st">...</div>
@@ -841,8 +966,10 @@ void handleCmd() {
   if (c.length() == 1) {
     switch (c[0]) {
       case 'f': case 'b': case 'l': case 'r':
+        courseStop("phone arrow");
         simMove = c[0]; simUntil = now + WEB_MOVE_TIMEOUT_MS; break;
-      case 'x': simMove = 0; break;
+      case 'x': courseStop("phone stop"); simMove = 0; break;
+      case 'c': case 'k': case 'q': courseStart(c[0]); break;
       case 'e': eggToggle();  break;
       case 'w': wingsStart(); break;
       case 's': soapStart();  break;
@@ -954,6 +1081,7 @@ void loop() {
   updateButtons(now);
 
   updateTaps(now);
+  updateCourse(now);
   updateDrive(now, dt);
   updateWings(now);
   updateSoap(now);
