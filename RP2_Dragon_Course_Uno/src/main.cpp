@@ -1,5 +1,5 @@
 #include <Arduino.h>
-#include <Servo.h>   // ships with the Arduino core, no extra library
+#include <Servo.h>   // arduino-libraries/Servo (lib_deps in platformio.ini)
 
 /*
   Dragon Robot — Arduino Uno, timed auto run of the MEC2105 course
