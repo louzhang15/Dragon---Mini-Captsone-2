@@ -21,7 +21,7 @@
     ACTION button, counted taps (TAP_WINDOW_MS between taps):
       1 tap  -> egg opens / closes
       2 taps -> wings flap 3 cycles
-      3 taps -> bubbles (soap-gun motor runs SOAP_RUN_MS)
+      3 taps -> bubbles (soap-gun motor runs SOAP_RUN_MS = 4 s)
 
   WIRING SUMMARY
     Drive (two DRV8833-style driver modules on the breadboard):
@@ -67,7 +67,7 @@
        Connect your phone to  "DragonRobot"  (password: see src/secrets.h),
        open  http://192.168.4.1  in the browser.
        Hold the arrows to drive (robot stops when you let go or if Wi-Fi
-       drops), tap Egg / Wings / Soap. Works at the same time as the dongle.
+       drops), tap Egg / Wings, hold Bubbles. Works at the same time as the dongle.
        Set ENABLE_WIFI_CONTROL = false to turn it off for the competition.
        "Tuning" panel (bottom of the page): change speeds, trims, angles,
        timings live. "Save to robot" keeps them in flash across reboots;
@@ -156,11 +156,14 @@ float EGG_SPEED_DPS    = 60;   // slow, smooth opening
 // ======================= SOAP SETTINGS ========================
 // The DC motor taken out of the soap gun, driven by a 3rd DRV8833
 // module (AIN1 22 / AIN2 23, motor on AO1/AO2).
-// Default: each press runs the motor for SOAP_RUN_MS (one dose).
+// Remote (3 taps): runs the motor for SOAP_RUN_MS (one dose).
+// Phone page: the bubble button runs the motor as long as it is held
+// (max SOAP_MAX_MS, stops 400 ms after the phone goes quiet).
 bool          SOAP_REVERSE     = false; // true = spin the other way (no bubbles?)
-unsigned long SOAP_RUN_MS      = 1500;  // dose length — tune by testing
+unsigned long SOAP_RUN_MS      = 4000;  // dose length on the remote: long enough
+                                        // for liquid to reach the ring and blow bubbles
 bool          SOAP_HOLD_TO_RUN = false; // true = runs as long as button is held
-unsigned long SOAP_MAX_MS      = 5000;  // safety limit in hold mode
+unsigned long SOAP_MAX_MS      = 10000; // safety limit when held (phone, or hold mode)
 unsigned long SOAP_COOLDOWN_MS = 1000;  // min. time between two doses
 int           SOAP_POWER_PCT   = 65;    // 65% of 9.3 V ≈ 6 V = the gun's 4xAA.
                                         // Formula: 100 × 6 / battery voltage.
@@ -378,6 +381,8 @@ void eggToggle() {
 bool soapRunning = false;
 unsigned long soapStartedAt = 0;
 unsigned long soapLastEnded = 0;
+unsigned long soapHoldUntil = 0;   // phone hold: run until this time (0 = no hold)
+bool soapHoldLocked = false;       // phone hold hit SOAP_MAX_MS: wait for release
 
 void soapMotor(bool on) {
   if (!on) {                                   // off = coast (both LOW)
@@ -414,7 +419,12 @@ void soapStart() {
 void updateSoap(unsigned long now) {
   if (!soapRunning) return;
   bool stop;
-  if (SOAP_HOLD_TO_RUN) {
+  if (soapHoldUntil) {
+    // Phone button held: each repeat pushes soapHoldUntil forward.
+    // Released or phone quiet -> stops; never longer than SOAP_MAX_MS.
+    stop = (now >= soapHoldUntil) || (now - soapStartedAt >= SOAP_MAX_MS);
+    if (stop && now - soapStartedAt >= SOAP_MAX_MS) soapHoldLocked = true;
+  } else if (SOAP_HOLD_TO_RUN) {
     // Runs while the button is held (or SOAP_RUN_MS for a serial 's' test),
     // but never longer than SOAP_MAX_MS.
     bool held = buttons[BTN_ACTION].stable;
@@ -426,6 +436,7 @@ void updateSoap(unsigned long now) {
     soapMotor(false);
     soapRunning = false;
     soapLastEnded = now;
+    soapHoldUntil = 0;
     Serial.println("[soap] motor OFF");
   }
 }
@@ -771,7 +782,7 @@ input{-webkit-user-select:auto;user-select:auto}
 <div class="act">
  <button onclick="cmd('e')">Egg (open / close)</button>
  <button onclick="cmd('w')">Wings (3 flaps)</button>
- <button onclick="cmd('s')">Soap / bubbles</button>
+ <button id="soap">Bubbles (hold)</button>
 </div>
 <div id="st">...</div>
 <details id="tune"><summary>Tuning</summary>
@@ -812,7 +823,11 @@ document.querySelectorAll('[data-m]').forEach(b=>{
  ['pointerup','pointerleave','pointercancel'].forEach(ev=>b.addEventListener(ev,()=>{if(timer)stop();}));
 });
 document.getElementById('stop').onclick=stop;
-document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
+let sT=null;const sb=$('soap');
+function soapUp(){if(sT){clearInterval(sT);sT=null;}sb.classList.remove('on');cmd('T');}
+sb.addEventListener('pointerdown',e=>{e.preventDefault();soapUp();sb.classList.add('on');cmd('S');sT=setInterval(()=>cmd('S'),150);});
+['pointerup','pointerleave','pointercancel'].forEach(ev=>sb.addEventListener(ev,()=>{if(sT)soapUp();}));
+document.addEventListener('visibilitychange',()=>{if(document.hidden){stop();if(sT)soapUp();}});
 setInterval(()=>fetch('/status').then(r=>r.text()).then(t=>st.textContent=t).catch(()=>st.textContent='not connected'),700);
 </script></body></html>)HTML";
 
@@ -829,6 +844,15 @@ void handleCmd() {
       case 'e': eggToggle();  break;
       case 'w': wingsStart(); break;
       case 's': soapStart();  break;
+      case 'S':                          // bubble button held on the phone
+        if (soapHoldLocked) break;
+        if (!soapRunning) soapStart();
+        if (soapRunning) soapHoldUntil = now + WEB_MOVE_TIMEOUT_MS;
+        break;
+      case 'T':                          // bubble button released
+        soapHoldLocked = false;
+        if (soapHoldUntil) soapHoldUntil = now;
+        break;
     }
   }
   web.send(200, "text/plain", "ok");
