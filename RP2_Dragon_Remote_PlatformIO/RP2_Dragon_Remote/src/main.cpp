@@ -21,7 +21,7 @@
     ACTION button, counted taps (TAP_WINDOW_MS between taps):
       1 tap  -> egg opens / closes
       2 taps -> wings flap 3 cycles
-      3 taps -> bubbles (soap-gun motor runs SOAP_RUN_MS = 4 s)
+      3 taps -> bubbles (soap-gun motor runs SOAP_RUN_MS = 10 s)
 
   WIRING SUMMARY
     Drive (two DRV8833-style driver modules on the breadboard):
@@ -160,8 +160,8 @@ float EGG_SPEED_DPS    = 60;   // slow, smooth opening
 // Phone page: the bubble button runs the motor as long as it is held
 // (max SOAP_MAX_MS, stops 400 ms after the phone goes quiet).
 bool          SOAP_REVERSE     = false; // true = spin the other way (no bubbles?)
-unsigned long SOAP_RUN_MS      = 4000;  // dose length on the remote: long enough
-                                        // for liquid to reach the ring and blow bubbles
+unsigned long SOAP_RUN_MS      = 10000; // dose length on the remote (10 s). Always
+                                        // this value at boot: a saved value is ignored.
 bool          SOAP_HOLD_TO_RUN = false; // true = runs as long as button is held
 unsigned long SOAP_MAX_MS      = 10000; // safety limit when held (phone, or hold mode)
 unsigned long SOAP_COOLDOWN_MS = 1000;  // min. time between two doses
@@ -613,7 +613,7 @@ Param params[] = {
   {"eCl",    "Egg closed (deg)",         "Egg",   P_FLOAT, &EGG_CLOSED_ANGLE,    0,    180,   1},
   {"eOp",    "Egg open (deg)",           "Egg",   P_FLOAT, &EGG_OPEN_ANGLE,      0,    180,   1},
   {"eSpd",   "Egg speed (deg/s)",        "Egg",   P_FLOAT, &EGG_SPEED_DPS,       10,   600,   5},
-  {"sRun",   "Dose length (ms)",         "Bubbles",P_ULONG,&SOAP_RUN_MS,         100,  5000,  100},
+  {"sRun",   "Dose length (ms)",         "Bubbles",P_ULONG,&SOAP_RUN_MS,         100,  15000, 100},
   {"sHold",  "Run while held",           "Bubbles",P_BOOL, &SOAP_HOLD_TO_RUN,    0,    1,     1},
   {"sMax",   "Max run when held (ms)",   "Bubbles",P_ULONG,&SOAP_MAX_MS,         500,  10000, 100},
   {"sCool",  "Cooldown (ms)",            "Bubbles",P_ULONG,&SOAP_COOLDOWN_MS,    0,    5000,  100},
@@ -681,8 +681,10 @@ void loadParams() {
   if (!LOAD_SAVED_PARAMS) return;
   int n = 0;
   prefs.begin(PREFS_NS, true);
-  for (int i = 0; i < NUM_PARAMS; i++)
+  for (int i = 0; i < NUM_PARAMS; i++) {
+    if (strcmp(params[i].key, "sRun") == 0) continue;   // code value always wins
     if (prefs.isKey(params[i].key)) { paramSet(params[i], prefs.getFloat(params[i].key)); n++; }
+  }
   prefs.end();
   if (n) Serial.printf("[params] %d saved value(s) loaded from flash\n", n);
 }
